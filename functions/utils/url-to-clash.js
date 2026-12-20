@@ -1498,17 +1498,42 @@ export function urlToClashProxy(url) {
             const query = new URLSearchParams(queryIndex < 0 ? '' : beforeHash.slice(queryIndex + 1));
             let server;
             let port;
-            if (authority.startsWith('[')) {
-                const end = authority.indexOf(']');
-                server = authority.slice(1, end);
-                port = Number(authority.slice(end + 2));
-            } else {
-                const split = authority.lastIndexOf(':');
-                server = authority.slice(0, split);
-                port = Number(authority.slice(split + 1));
+            let userinfoUsername;
+            let userinfoPassword;
+            // 兼容 mierus://username:password@host?port=1234&protocol=TCP 格式（HENET/TaroNet 等）
+            let hostAuthority = authority;
+            const atIndex = authority.lastIndexOf('@');
+            if (atIndex >= 0) {
+                const userinfo = authority.slice(0, atIndex);
+                hostAuthority = authority.slice(atIndex + 1);
+                const colon = userinfo.indexOf(':');
+                if (colon >= 0) {
+                    userinfoUsername = decodeURIComponent(userinfo.slice(0, colon));
+                    userinfoPassword = decodeURIComponent(userinfo.slice(colon + 1));
+                } else {
+                    userinfoUsername = decodeURIComponent(userinfo);
+                }
             }
+            if (hostAuthority.startsWith('[')) {
+                const end = hostAuthority.indexOf(']');
+                server = hostAuthority.slice(1, end);
+                port = Number(hostAuthority.slice(end + 2));
+            } else {
+                const split = hostAuthority.lastIndexOf(':');
+                if (split >= 0 && /^\d+$/.test(hostAuthority.slice(split + 1))) {
+                    server = hostAuthority.slice(0, split);
+                    port = Number(hostAuthority.slice(split + 1));
+                } else {
+                    server = hostAuthority;
+                    port = Number(query.get('port'));
+                }
+            }
+            if (!server || !Number.isFinite(port) || port <= 0) return null;
             const proxy = { name: extractName(url) || `Mieru-${server}`, type: 'mieru', server, port };
+            if (userinfoUsername) proxy.username = userinfoUsername;
+            if (userinfoPassword) proxy.password = userinfoPassword;
             for (const key of ['username', 'password', 'transport', 'handshake-mode', 'profile']) if (query.has(key)) proxy[key] = query.get(key);
+            if (!proxy.transport && query.has('protocol')) proxy.transport = query.get('protocol');
             for (const key of ['udp', 'multiplexing']) if (query.has(key)) proxy[key] = query.get(key) === 'true';
             if (query.has('mtu')) proxy.mtu = Number(query.get('mtu'));
             return proxy;
