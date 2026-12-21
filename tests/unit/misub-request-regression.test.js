@@ -677,18 +677,27 @@ describe('handleMisubRequest regression coverage', () => {
             });
             const text = await response.text();
 
-            expect(response.status).toBe(200);
-            expect(text.trim()).toBe('');
+            // 上游失败且没有可用缓存：返回 503 让客户端保留上一次的结果，
+            // 而不是用空内容的 200 让客户端把节点清空。
+            expect(response.status).toBe(503);
+            expect(text).not.toBe('');
             expect(response.headers.get('Subscription-Userinfo')).toBeNull();
-            expect(waitUntilPromises.length).toBeGreaterThan(0);
+            // 订阅组访问是只读链路：不再产生写回任务。
+            expect(waitUntilPromises.length).toBe(0);
             expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[MiSub Request]'));
             expect(logSpy).toHaveBeenCalledWith('[MiSub Nodes] Count/Length: 0');
 
             await Promise.all(waitUntilPromises);
 
+            // 订阅组访问是只读的：失败不会把已存储的节点数/流量清零。
             const [updatedSub] = adapter.store.get('misub_subscriptions_v1');
-            expect(updatedSub.nodeCount).toBe(0);
-            expect(updatedSub.userInfo).toBeNull();
+            expect(updatedSub.nodeCount).toBe(86);
+            expect(updatedSub.userInfo).toEqual({
+                upload: 10,
+                download: 20,
+                total: 1000,
+                expire: 2000,
+            });
         } finally {
             logSpy.mockRestore();
         }
@@ -867,6 +876,289 @@ describe('handleMisubRequest regression coverage', () => {
         } finally {
             logSpy.mockRestore();
             warnSpy.mockRestore();
+        }
+    });
+
+    it('关闭「流量与到期时间节点」时不注入伪节点（即使有流量与到期信息）', async () => {
+        const subscriptions = [
+            {
+                id: 'sub-a',
+                name: 'Airport A',
+                url: 'https://airport.example/sub',
+                enabled: true,
+                enableNodeCache: false,
+                userInfo: { upload: 10, download: 20, total: 1000, expire: 1893456000 },
+            },
+        ];
+        const profiles = [
+            {
+                id: 'p1',
+                name: 'Profile',
+                enabled: true,
+                subscriptions: ['sub-a'],
+                expiresAt: '2030-01-01',
+                customId: 'p1',
+                linkId: 'p1',
+            },
+        ];
+        const adapter = createStorageAdapter({
+            settings: {
+                mytoken: 'stable-token',
+                enableFlagEmoji: false,
+                enableTrafficNode: false,
+                profileToken: 'profiles',
+            },
+            subscriptions,
+            profiles,
+        });
+        createAdapter.mockReturnValue(adapter);
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response('trojan://pass@example.com:443#HK', { status: 200 }))
+        );
+
+        const logSpy = silenceExpectedRequestLogs();
+        try {
+            const { handleMisubRequest } =
+                await import('../../functions/modules/subscription/main-handler.js');
+            const response = await handleMisubRequest({
+                request: new Request('https://misub.example/stable-token?target=nodes&refresh=1', {
+                    headers: { 'User-Agent': 'ClashMeta' },
+                }),
+                env: {},
+                waitUntil: vi.fn(),
+            });
+            const text = await response.text();
+
+            expect(text).not.toContain('流量剩余');
+            expect(text).not.toContain('到期时间 ≫');
+            expect(text).toContain('trojan://pass@example.com:443');
+        } finally {
+            logSpy.mockRestore();
+        }
+    });
+
+    it('设置为缺省（undefined）时也按关闭处理，不注入伪节点', async () => {
+        const subscriptions = [
+            {
+                id: 'sub-a',
+                name: 'Airport A',
+                url: 'https://airport.example/sub',
+                enabled: true,
+                enableNodeCache: false,
+                userInfo: { upload: 10, download: 20, total: 1000, expire: 1893456000 },
+            },
+        ];
+        const adapter = createStorageAdapter({
+            settings: { mytoken: 'stable-token', enableFlagEmoji: false },
+            subscriptions,
+        });
+        createAdapter.mockReturnValue(adapter);
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response('trojan://pass@example.com:443#HK', { status: 200 }))
+        );
+
+        const logSpy = silenceExpectedRequestLogs();
+        try {
+            const { handleMisubRequest } =
+                await import('../../functions/modules/subscription/main-handler.js');
+            const response = await handleMisubRequest({
+                request: new Request('https://misub.example/stable-token?target=nodes&refresh=1', {
+                    headers: { 'User-Agent': 'ClashMeta' },
+                }),
+                env: {},
+                waitUntil: vi.fn(),
+            });
+            const text = await response.text();
+            expect(text).not.toContain('流量剩余');
+            expect(text).not.toContain('到期时间 ≫');
+        } finally {
+            logSpy.mockRestore();
+        }
+    });
+
+    it('开关变化后，旧聚合缓存（含伪节点）不会被继续使用', async () => {
+        const subscriptions = [
+            {
+                id: 'sub-a',
+                name: 'Airport A',
+                url: 'https://airport.example/sub',
+                enabled: true,
+                enableNodeCache: false,
+            },
+        ];
+        const adapter = createStorageAdapter({
+            settings: { mytoken: 'stable-token', enableFlagEmoji: false, enableTrafficNode: false },
+            subscriptions,
+        });
+        adapter.store.set('node_cache_token_stable-token', {
+            nodes: [
+                'trojan://00000000-0000-0000-0000-000000000000@127.0.0.1:443#%E6%B5%81%E9%87%8F%E5%89%A9%E4%BD%99%20%E2%89%AB%20970%20B',
+                'trojan://pass@example.com:443#HK',
+            ].join('\n'),
+            timestamp: Date.now(),
+            nodeCount: 2,
+            sources: ['Airport A'],
+            flags: { trafficNodes: true },
+        });
+        createAdapter.mockReturnValue(adapter);
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response('trojan://pass@example.com:443#HK', { status: 200 }))
+        );
+
+        const logSpy = silenceExpectedRequestLogs();
+        try {
+            const { handleMisubRequest } =
+                await import('../../functions/modules/subscription/main-handler.js');
+            const response = await handleMisubRequest({
+                request: new Request('https://misub.example/stable-token?target=nodes', {
+                    headers: { 'User-Agent': 'ClashMeta' },
+                }),
+                env: {},
+                waitUntil: vi.fn(),
+            });
+            const text = await response.text();
+
+            expect(text).not.toContain('流量剩余');
+            // 旧缓存被判定失效后必须重新拉取
+            expect(fetch).toHaveBeenCalled();
+        } finally {
+            logSpy.mockRestore();
+        }
+    });
+
+    it('emits Subscription-Userinfo and Content-Disposition for base64 clients such as Shadowrocket', async () => {
+        const subscriptions = [
+            {
+                id: 'sub-k2',
+                name: 'Upstream',
+                url: 'https://provider.example/sub',
+                enabled: true,
+                userInfo: {
+                    upload: 1024,
+                    download: 2048,
+                    total: 107374182400,
+                    expire: 1796054400,
+                },
+            },
+        ];
+        const profiles = [
+            {
+                id: 'prof-sr',
+                name: 'zhangsan',
+                customId: 'sr-demo',
+                enabled: true,
+                subscriptions: ['sub-k2'],
+                manualNodes: [],
+            },
+        ];
+        const adapter = createStorageAdapter({
+            settings: {
+                mytoken: 'stable-token',
+                profileToken: 'profiles',
+                UpdateInterval: 12,
+                enableFlagEmoji: false,
+                enableTrafficNode: false,
+            },
+            subscriptions,
+            profiles,
+        });
+        createAdapter.mockReturnValue(adapter);
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(
+                async () =>
+                    new Response('trojan://pass@example.com:443#US-Main', {
+                        status: 200,
+                        headers: {
+                            'Subscription-Userinfo':
+                                'upload=1024; download=2048; total=107374182400; expire=1796054400',
+                        },
+                    })
+            )
+        );
+
+        const logSpy = silenceExpectedRequestLogs();
+        try {
+            const { handleMisubRequest } =
+                await import('../../functions/modules/subscription/main-handler.js');
+            const response = await handleMisubRequest({
+                request: new Request('https://misub.example/profiles/sr-demo?refresh=1', {
+                    headers: { 'User-Agent': 'Shadowrocket/2000' },
+                }),
+                env: {},
+                waitUntil: vi.fn(),
+            });
+            const body = await response.text();
+            const decoded = Buffer.from(body, 'base64').toString('utf-8');
+
+            expect(response.status).toBe(200);
+            expect(response.headers.get('Subscription-Userinfo')).toBe(
+                'upload=1024; download=2048; total=107374182400; expire=1796054400'
+            );
+            expect(response.headers.get('Profile-Update-Interval')).toBe('12');
+            expect(response.headers.get('Content-Disposition')).toBe(
+                'attachment; filename="zhangsan"; filename*=utf-8\'\'zhangsan'
+            );
+            expect(decoded).toContain('trojan://pass@example.com:443#');
+        } finally {
+            logSpy.mockRestore();
+        }
+    });
+
+    it('omits Subscription-Userinfo for base64 manual-node-only profiles while keeping Content-Disposition', async () => {
+        const subscriptions = [
+            {
+                id: 'manual-1',
+                name: 'Direct Node',
+                url: 'trojan://pass@example.com:443#Direct',
+                enabled: true,
+            },
+        ];
+        const profiles = [
+            {
+                id: 'prof-manual',
+                name: '亲友节点',
+                customId: 'manual-demo',
+                enabled: true,
+                subscriptions: [],
+                manualNodes: ['manual-1'],
+            },
+        ];
+        const adapter = createStorageAdapter({
+            settings: {
+                mytoken: 'stable-token',
+                profileToken: 'profiles',
+                enableFlagEmoji: false,
+                enableTrafficNode: false,
+            },
+            subscriptions,
+            profiles,
+        });
+        createAdapter.mockReturnValue(adapter);
+
+        const logSpy = silenceExpectedRequestLogs();
+        try {
+            const { handleMisubRequest } =
+                await import('../../functions/modules/subscription/main-handler.js');
+            const response = await handleMisubRequest({
+                request: new Request('https://misub.example/profiles/manual-demo?refresh=1', {
+                    headers: { 'User-Agent': 'Shadowrocket/2000' },
+                }),
+                env: {},
+                waitUntil: vi.fn(),
+            });
+
+            expect(response.status).toBe(200);
+            expect(response.headers.get('Subscription-Userinfo')).toBeNull();
+            expect(response.headers.get('Profile-Update-Interval')).toBeNull();
+            expect(response.headers.get('Content-Disposition')).toContain(
+                "filename*=utf-8''%E4%BA%B2%E5%8F%8B%E8%8A%82%E7%82%B9"
+            );
+        } finally {
+            logSpy.mockRestore();
         }
     });
 });

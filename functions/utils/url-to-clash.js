@@ -4,6 +4,7 @@
 
 import { extractNodeMetadata } from '../modules/utils/metadata-extractor.js';
 import { isLocalProxyEndpoint } from './node-utils.js';
+import { parseXhttpExtra, applyDownloadInheritanceGuard } from './xhttp-extra.js';
 
 const VIRTUAL_INFO_NODE_PASSWORD = '00000000-0000-0000-0000-000000000000';
 
@@ -165,6 +166,22 @@ function parseVlessUrl(url) {
             }
         }
 
+        // H2 (HTTP/2) 配置：path / host 与 ws 同名参数，格式与 vmess 解析保持一致
+        if (network === 'h2') {
+            const h2Opts = {};
+            if (params.get('path')) h2Opts.path = params.get('path');
+            if (params.get('host')) {
+                h2Opts.host = params
+                    .get('host')
+                    .split(',')
+                    .map((host) => host.trim())
+                    .filter(Boolean);
+            }
+            if (Object.keys(h2Opts).length > 0) {
+                proxy['h2-opts'] = h2Opts;
+            }
+        }
+
         // xHTTP 配置
         if (network === 'xhttp') {
             const xhttpOpts = {};
@@ -191,46 +208,27 @@ function parseVlessUrl(url) {
                 xhttpOpts.mode = params.get('mode');
             }
 
-            /*
-             * Xray XHTTP 分享链接中的高级参数通常保存在 extra JSON 中：
-             *
-             * extra={
-             *   "xPaddingObfsMode": true,
-             *   "xPaddingMethod": "tokenish",
-             *   "xPaddingPlacement": "queryInHeader",
-             *   "xPaddingHeader": "...",
-             *   "xPaddingKey": "..."
-             * }
-             *
-             * 转换为 Mihomo / Clash Meta 的 xhttp-opts 字段。
-             */
-            const extraRaw = params.get('extra');
-
-            if (extraRaw) {
+            const extraParam = params.get('extra');
+            if (extraParam) {
                 try {
-                    const extra = JSON.parse(extraRaw);
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingObfsMode')) {
-                        xhttpOpts['x-padding-obfs-mode'] = extra.xPaddingObfsMode;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingMethod')) {
-                        xhttpOpts['x-padding-method'] = extra.xPaddingMethod;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingPlacement')) {
-                        xhttpOpts['x-padding-placement'] = extra.xPaddingPlacement;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingHeader')) {
-                        xhttpOpts['x-padding-header'] = extra.xPaddingHeader;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingKey')) {
-                        xhttpOpts['x-padding-key'] = extra.xPaddingKey;
+                    const extraFields = parseXhttpExtra(JSON.parse(extraParam));
+                    const { headers: extraHeaders, ...rest } = extraFields;
+                    Object.assign(xhttpOpts, rest);
+                    // URL 的 host 参数是分享链接的显式声明，优先级高于 extra 里的同名头；
+                    // HTTP 头名大小写不敏感，小写 host 也要让位，避免同一头出现两份。
+                    if (extraHeaders) {
+                        const mergedHeaders = { ...extraHeaders };
+                        if (xhttpOpts.headers?.Host) {
+                            for (const key of Object.keys(mergedHeaders)) {
+                                if (key.toLowerCase() === 'host') {
+                                    delete mergedHeaders[key];
+                                }
+                            }
+                        }
+                        xhttpOpts.headers = { ...mergedHeaders, ...(xhttpOpts.headers || {}) };
                     }
                 } catch (e) {
-                    // extra 非法时不能让整个订阅转换失败
+                    // extra 非法时不能让整个订阅转换失败。
                     console.warn('[MiSub] XHTTP extra 参数解析失败:', e);
                 }
             }
@@ -323,6 +321,14 @@ function parseVlessUrl(url) {
             proxy['dialer-proxy'] = params.get('dp');
         }
 
+        const xhttpOpts = proxy['xhttp-opts'];
+        if (xhttpOpts) {
+            const upstreamPublicKey = proxy['reality-opts'] && proxy['reality-opts']['public-key'];
+            applyDownloadInheritanceGuard(xhttpOpts, {
+                upstreamReality: typeof upstreamPublicKey === 'string' && upstreamPublicKey !== '',
+            });
+        }
+
         return proxy;
     } catch (e) {
         console.error('解析 VLESS URL 失败:', e);
@@ -384,6 +390,22 @@ function parseTrojanUrl(url) {
             }
             if (Object.keys(wsOpts).length > 0) {
                 proxy['ws-opts'] = wsOpts;
+            }
+        }
+
+        // H2 (HTTP/2) 配置：path / host 与 ws 同名参数，格式与 vmess 解析保持一致
+        if (network === 'h2') {
+            const h2Opts = {};
+            if (params.get('path')) h2Opts.path = params.get('path');
+            if (params.get('host')) {
+                h2Opts.host = params
+                    .get('host')
+                    .split(',')
+                    .map((host) => host.trim())
+                    .filter(Boolean);
+            }
+            if (Object.keys(h2Opts).length > 0) {
+                proxy['h2-opts'] = h2Opts;
             }
         }
 
@@ -777,10 +799,11 @@ function parseHysteria2Url(url) {
             auth: password,
         };
 
-        // SNI
-        if (params.get('sni')) {
-            proxy.servername = params.get('sni');
-            proxy.sni = params.get('sni');
+        // SNI（兼容 Shadowrocket 的 peer 参数）
+        const sniParam = params.get('sni') || params.get('peer');
+        if (sniParam) {
+            proxy.servername = sniParam;
+            proxy.sni = sniParam;
         }
 
         // Skip cert verify
@@ -793,6 +816,10 @@ function parseHysteria2Url(url) {
         if (handshakeTimeout) {
             proxy['handshake-timeout'] = parseInt(handshakeTimeout, 10);
         }
+
+        // 证书指纹固定（兼容 pinSHA256 / hpkp / fingerprint），自签证书场景必需
+        const pinParam = params.get('pinSHA256') || params.get('hpkp') || params.get('fingerprint');
+        if (pinParam) proxy.fingerprint = pinParam;
 
         // Obfs
         if (params.get('obfs')) {
@@ -808,6 +835,9 @@ function parseHysteria2Url(url) {
         if (params.get('hop-interval')) proxy['hop-interval'] = params.get('hop-interval');
         if (params.get('up')) proxy.up = params.get('up');
         if (params.get('down')) proxy.down = params.get('down');
+        // 兼容 Shadowrocket / v2rayN 的 upmbps / downmbps
+        if (!proxy.up && params.get('upmbps')) proxy.up = `${params.get('upmbps')} Mbps`;
+        if (!proxy.down && params.get('downmbps')) proxy.down = `${params.get('downmbps')} Mbps`;
         const fastOpen = params.get('fast_open') || params.get('fast-open');
         if (fastOpen === '1' || fastOpen === 'true') {
             proxy['fast-open'] = true;
@@ -1325,7 +1355,9 @@ function parseHttpsUrl(url, isTls = true) {
 function parseSocks5Url(url) {
     try {
         // socks5://username:password@server:port?tls=1#name
-        const body = url.substring(9);
+        // 233boy 用的是 socks://（8 字符），socks5:// 是 9 字符，按 :// 位置截取才能两种都对。
+        const schemeEnd = url.indexOf('://');
+        const body = url.substring(schemeEnd + 3);
         const atIndex = body.indexOf('@');
         if (atIndex === -1) return null;
 
@@ -1343,6 +1375,15 @@ function parseSocks5Url(url) {
         const { server, port } = parseHostPort(serverPart);
         const params = parseQueryParams(url);
         const name = extractName(url);
+
+        // 233boy 的 Socks 链接把 user:pass 整体做了 base64（socks://<base64(user:pass)>@...），
+        // 这种 userInfo 里没有明文冒号，先 base64 解码再拆分；解不开或解完没有冒号就按原样处理。
+        if (userInfo && userInfo.indexOf(':') === -1) {
+            const decoded = base64Decode(userInfo);
+            if (decoded && decoded !== userInfo && decoded.indexOf(':') !== -1) {
+                userInfo = decoded;
+            }
+        }
 
         let username = '';
         let password = '';
@@ -1568,7 +1609,8 @@ export function urlToClashProxy(url) {
         return parseHttpsUrl(url);
     } else if (lowerUrl.startsWith('http://')) {
         return parseHttpsUrl(url, false);
-    } else if (lowerUrl.startsWith('socks5://')) {
+    } else if (lowerUrl.startsWith('socks5://') || lowerUrl.startsWith('socks://')) {
+        // 233boy 生成的 Socks 链接用的是 socks://（不带 5），也要认。
         return parseSocks5Url(url);
     }
 
@@ -1636,6 +1678,46 @@ export function urlsToClashProxies(urls, options = {}) {
         .filter(
             (proxy) => proxy !== null && (isVirtualInfoProxy(proxy) || !isLocalProxyEndpoint(proxy))
         );
+}
+
+/**
+ * 将 WireGuard 节点的本地地址收敛为 Clash/Mihomo 的字段形状。
+ *
+ * parseWireguardUrl 用数组保存 address 的多地址与 CIDR（供 sing-box 的 local_address
+ * 和 clash-to-url 往返使用），但 Clash/Mihomo 的 ip / ipv6 是字符串字段，输出配置前
+ * 需各取一个地址，否则内核校验报：
+ * `proxy N: 'ip' expected type 'string', got unconvertible type '[]interface {}'`
+ * @param {Object} proxy - Clash 代理对象
+ * @returns {Object} ip / ipv6 为字符串的代理对象；无需处理时原样返回
+ */
+export function normalizeWireGuardLocalAddresses(proxy) {
+    if (!proxy || typeof proxy !== 'object') return proxy;
+    if (String(proxy.type || '').toLowerCase() !== 'wireguard') return proxy;
+    if (!Array.isArray(proxy.ip) && !Array.isArray(proxy.ipv6)) return proxy;
+
+    const collect = (value) =>
+        (Array.isArray(value) ? value : value ? [value] : [])
+            .filter((item) => typeof item === 'string' || typeof item === 'number')
+            .map((item) => String(item).trim())
+            // 不带前缀时内核按 /32、/128 处理；纯地址形式在各 Clash 系客户端兼容性最好
+            .map((item) => item.replace(/\/\d+$/, ''))
+            .filter(Boolean);
+    const addresses = [...collect(proxy.ip), ...collect(proxy.ipv6)];
+
+    const normalized = { ...proxy };
+    const ipv4 = addresses.find((item) => !item.includes(':'));
+    const ipv6 = addresses.find((item) => item.includes(':'));
+    if (ipv4) {
+        normalized.ip = ipv4;
+    } else {
+        delete normalized.ip;
+    }
+    if (ipv6) {
+        normalized.ipv6 = ipv6;
+    } else {
+        delete normalized.ipv6;
+    }
+    return normalized;
 }
 
 /**

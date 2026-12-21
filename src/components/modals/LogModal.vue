@@ -6,9 +6,15 @@
     import { api } from '../../lib/http.js';
     import { useI18n } from '../../i18n/index.js';
     import { confirmAction } from '../../composables/useConfirm.js';
+    import { useDataStore } from '../../stores/useDataStore.js';
 
     const props = defineProps({
         show: Boolean,
+        // 优先按订阅组唯一 ID 过滤；老日志没有 profileId 时回退到名称
+        filterProfileId: {
+            type: String,
+            default: '',
+        },
         filterProfileName: {
             type: String,
             default: '',
@@ -18,8 +24,11 @@
     const emit = defineEmits(['update:show']);
 
     const { showToast } = useToastStore();
+    const dataStore = useDataStore();
     const { t, locale } = useI18n();
     const logs = ref([]);
+    const totalLogs = ref(0);
+    const logsTruncated = ref(false);
     const isLoading = ref(false);
     const expandedLogId = ref(null);
 
@@ -30,8 +39,15 @@
     // Pagination Computed Properties
     // Pagination Computed Properties
     const filteredLogs = computed(() => {
-        if (!props.filterProfileName) return logs.value;
-        return logs.value.filter((log) => log.profileName === props.filterProfileName);
+        const { filterProfileId, filterProfileName } = props;
+        // 老日志没有 profileId，无法判定归属，只在全局视图里展示，避免同名串台
+        if (filterProfileId) {
+            return logs.value.filter((log) => log.profileId === filterProfileId);
+        }
+        if (filterProfileName) {
+            return logs.value.filter((log) => log.profileName === filterProfileName);
+        }
+        return logs.value;
     });
 
     const totalPages = computed(() => Math.max(1, Math.ceil(filteredLogs.value.length / pageSize)));
@@ -47,6 +63,8 @@
             // Cache busting with explicit timestamp
             const data = await api.get(`/api/logs?t=${Date.now()}`);
             logs.value = data.data || [];
+            totalLogs.value = typeof data.total === 'number' ? data.total : logs.value.length;
+            logsTruncated.value = Boolean(data.truncated);
             // Reset to first page on refresh
             currentPage.value = 1;
         } catch (e) {
@@ -56,18 +74,34 @@
         }
     };
 
+    // 当前是否处于「单个订阅组」视图：此时只清该组的记录
+    const scopedProfileId = computed(() => String(props.filterProfileId || '').trim());
+
     const clearLogs = async () => {
+        const scoped = Boolean(scopedProfileId.value);
         const confirmed = await confirmAction({
-            message: t('logs.clearConfirm'),
+            message: scoped ? t('logs.clearConfirmScoped') : t('logs.clearConfirm'),
             variant: 'danger',
         });
         if (!confirmed) return;
 
         try {
-            await api.del('/api/logs');
-            logs.value = [];
+            const query = scoped
+                ? `?profileId=${encodeURIComponent(scopedProfileId.value)}&profileName=${encodeURIComponent(props.filterProfileName || '')}`
+                : '';
+            await api.del(`/api/logs${query}`);
             currentPage.value = 1;
-            showToast(t('logs.clearSuccess'), 'success');
+            if (scoped) {
+                // 只移除本组记录，其余订阅组的日志保持不动
+                logs.value = logs.value.filter((log) => log.profileId !== scopedProfileId.value);
+            } else {
+                logs.value = [];
+            }
+            totalLogs.value = logs.value.length;
+            logsTruncated.value = false;
+            // 计数已在后端归零，强制刷新订阅组数据，避免卡片上残留旧次数
+            await dataStore.fetchData(true);
+            showToast(scoped ? t('logs.clearSuccessScoped') : t('logs.clearSuccess'), 'success');
         } catch (e) {
             showToast(t('logs.clearFailed'), 'error');
         }
@@ -76,6 +110,41 @@
     const formatTime = (ts) => {
         if (!ts) return '-';
         return new Date(ts).toLocaleString(locale.value, { hour12: false });
+    };
+
+    const isLightMode = computed(() => {
+        const mode = dataStore.settings?.accessLogPersistenceMode;
+        return !mode || mode === 'light';
+    });
+
+    const formatCountryName = (code) => {
+        const raw = String(code || '').trim();
+        if (!raw || raw === 'N/A' || raw === 'Unknown') return '';
+        try {
+            if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+                const displayNames = new Intl.DisplayNames([locale.value], { type: 'region' });
+                const localized = displayNames.of(raw.toUpperCase());
+                if (localized && localized !== raw.toUpperCase()) return localized;
+            }
+        } catch (e) {
+            // Intl.DisplayNames 不可用时回退原始国家代码
+        }
+        return raw;
+    };
+
+    const formatLocation = (geo) => {
+        if (!geo) return t('logs.unknownLocation');
+        const parts = [];
+        const country = formatCountryName(geo.country);
+        if (country) parts.push(country);
+        if (geo.region && String(geo.region).trim()) parts.push(String(geo.region).trim());
+        if (geo.city && String(geo.city).trim()) parts.push(String(geo.city).trim());
+        return parts.length > 0 ? parts.join(' · ') : t('logs.unknownLocation');
+    };
+
+    const formatDuration = (log) => {
+        if (log?.details?.cached) return t('logs.cachedHit');
+        return `${log?.details?.duration || 0} ms`;
     };
 
     const toggleExpand = (id) => {
@@ -139,6 +208,15 @@
 
         <template #body>
             <div class="flex flex-col h-[60vh]">
+                <div
+                    v-if="!isLoading && (isLightMode || logsTruncated)"
+                    class="mb-2 space-y-1 text-[11px] text-amber-600 dark:text-amber-400 shrink-0"
+                >
+                    <p v-if="isLightMode">{{ t('logs.lightModeHint') }}</p>
+                    <p v-if="logsTruncated">
+                        {{ t('logs.truncatedHint', { shown: logs.length, total: totalLogs }) }}
+                    </p>
+                </div>
                 <div class="flex-1 overflow-y-auto custom-scrollbar pr-2 min-h-0">
                     <div v-if="isLoading" class="py-12 text-center text-gray-500">
                         <svg
@@ -233,14 +311,8 @@
                                             class="text-[10px] px-1 py-px rounded bg-gray-100 dark:bg-gray-700 text-gray-500 min-w-[24px] text-center"
                                             >{{ t('logs.location') }}</span
                                         >
-                                        <span class="truncate">
-                                            {{ log.geoInfo?.country || 'Unknown' }}
-                                            <span
-                                                v-if="log.geoInfo?.city"
-                                                class="text-gray-500 dark:text-gray-400 text-[10px]"
-                                            >
-                                                / {{ log.geoInfo.city }}</span
-                                            >
+                                        <span class="truncate" :title="formatLocation(log.geoInfo)">
+                                            {{ formatLocation(log.geoInfo) }}
                                         </span>
                                     </div>
                                     <div class="flex items-center gap-1.5 opacity-80">
@@ -276,9 +348,9 @@
                                                 class="text-gray-500 dark:text-gray-400 w-16 shrink-0"
                                                 >{{ t('logs.duration') }}:</span
                                             >
-                                            <span class="text-gray-700 dark:text-gray-300"
-                                                >{{ log.details?.duration || 0 }} ms</span
-                                            >
+                                            <span class="text-gray-700 dark:text-gray-300">{{
+                                                formatDuration(log)
+                                            }}</span>
                                         </div>
                                         <div class="flex col-span-1 sm:col-span-2">
                                             <span
@@ -287,11 +359,19 @@
                                             >
                                             <span class="text-gray-700 dark:text-gray-300 truncate">
                                                 {{
-                                                    t('logs.nodeSummary', {
-                                                        total: log.details?.totalNodes || 0,
-                                                        sources: log.details?.sourceCount || 0,
-                                                        success: log.details?.successCount || 0,
-                                                    })
+                                                    log.details?.cached
+                                                        ? t('logs.nodeSummaryCached', {
+                                                              total: log.details?.totalNodes || 0,
+                                                              sources:
+                                                                  log.details?.sourceCount || 0,
+                                                          })
+                                                        : t('logs.nodeSummary', {
+                                                              total: log.details?.totalNodes || 0,
+                                                              sources:
+                                                                  log.details?.sourceCount || 0,
+                                                              success:
+                                                                  log.details?.successCount || 0,
+                                                          })
                                                 }}
                                             </span>
                                         </div>
@@ -306,7 +386,23 @@
                                                 >{{ log.userAgent }}</span
                                             >
                                         </div>
+                                        <div
+                                            v-if="log.details?.error"
+                                            class="flex col-span-1 sm:col-span-2"
+                                        >
+                                            <span
+                                                class="text-gray-500 dark:text-gray-400 w-16 shrink-0"
+                                                >{{ t('logs.error') }}:</span
+                                            >
+                                            <span
+                                                class="text-red-600 dark:text-red-400 break-all"
+                                                >{{ log.details.error }}</span
+                                            >
+                                        </div>
                                     </div>
+                                    <p class="text-[10px] text-gray-400 dark:text-gray-500">
+                                        {{ t('logs.geoHint') }}
+                                    </p>
                                 </div>
 
                                 <div v-show="expandedLogId !== log.id" class="mt-2 text-center">

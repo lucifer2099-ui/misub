@@ -15,6 +15,21 @@ import { parseNodeList } from '../utils/node-parser.js';
 import { getProcessedUserAgent } from '../../utils/format-utils.js';
 import { buildFetchProxyUrl } from '../../utils/fetch-proxy-utils.js';
 import { isSuspiciousNodeCountDrop } from '../../services/node-cache-service.js';
+import { filterAutoUpdateSubscriptions, isAutoUpdatePaused } from '../../utils/auto-update.js';
+import { assertPublicNetworkUrl } from '../security-utils.js';
+import {
+    isNodePersistenceEnabled,
+    refreshSubscriptionSnapshot,
+} from '../../services/node-persistence-service.js';
+
+// 单个订阅的出站抓取超时（毫秒）
+const SINGLE_SUBSCRIPTION_TIMEOUT_MS = 15000;
+
+// 与订阅输出链路共用同一道公网校验：本地 / 内网 / 元数据地址在发请求前拒绝。
+function assertSubscriptionFetchUrl(subUrl, requestUrl) {
+    assertPublicNetworkUrl(subUrl);
+    return assertPublicNetworkUrl(requestUrl).toString();
+}
 
 // 创建用于全局匹配的协议正则表达式
 const NODE_PROTOCOL_GLOBAL_REGEX = new RegExp(
@@ -55,6 +70,23 @@ function detectSubscriptionBodyError(text) {
     const error = new Error(message);
     if (status) error.status = status;
     return error;
+}
+
+async function resolveNodePersistenceSettings(env) {
+    try {
+        const storageAdapter = StorageFactory.createAdapter(
+            env,
+            await StorageFactory.getStorageType(env)
+        );
+        return (
+            (await storageAdapter.get(KV_KEY_SETTINGS)) || {
+                storageType: await StorageFactory.getStorageType(env),
+            }
+        );
+    } catch (error) {
+        console.warn('[NodeHandler] Failed to load persistence settings:', error?.message || error);
+        return {};
+    }
 }
 
 async function resolveNodeCountFetchCfOptions(env) {
@@ -98,6 +130,43 @@ export async function handleNodeCountRequest(request, env) {
             return createErrorResponse('Invalid or missing url', 400);
         }
 
+        // D1 节点持久化：手动刷新直接刷新快照，并从快照结果回填，
+        // 避免「刷新快照 + 再拉一遍计数」的重复请求。
+        if (isNodePersistenceEnabled(env, await resolveNodePersistenceSettings(env))) {
+            const persistenceAdapter = StorageFactory.createAdapter(
+                env,
+                await StorageFactory.getStorageType(env)
+            );
+            const allSubs =
+                (typeof persistenceAdapter.getAllSubscriptions === 'function'
+                    ? await persistenceAdapter.getAllSubscriptions()
+                    : await persistenceAdapter.get('misub_subscriptions_v1')) || [];
+            const target = allSubs.find((item) => item.url === subUrl);
+            if (target) {
+                const refreshed = await refreshSubscriptionSnapshot(env, target, {
+                    reason: 'manual-refresh',
+                });
+                if (!refreshed.success) {
+                    return createJsonResponse({
+                        success: false,
+                        error: refreshed.error || '刷新失败',
+                        errorType: 'fetch_failed',
+                        count: Number(target.nodeCount) || 0,
+                        userInfo: target.userInfo || null,
+                    });
+                }
+                // 持久化模式下唯一事实源是快照：不再回写 subscriptions 的运行时字段。
+                return createJsonResponse({
+                    success: true,
+                    data: {
+                        count: refreshed.nodeCount,
+                        userInfo: refreshed.userInfo || null,
+                        fromPersistence: true,
+                    },
+                });
+            }
+        }
+
         const result = { count: 0, userInfo: null };
         let trafficRequestSucceeded = false;
         let nodeCountRequestSucceeded = false;
@@ -111,16 +180,24 @@ export async function handleNodeCountRequest(request, env) {
         if (fetchProxy && typeof fetchProxy === 'string' && fetchProxy.trim()) {
             requestUrl = buildFetchProxyUrl(fetchProxy, subUrl, processedUserAgent);
         }
+        try {
+            requestUrl = assertSubscriptionFetchUrl(subUrl, requestUrl);
+        } catch (urlError) {
+            return createErrorResponse(urlError.message, 400);
+        }
 
         try {
             // 使用统一的User-Agent策略
             const fetchOptions = {
                 headers: { 'User-Agent': processedUserAgent },
                 redirect: 'follow',
+                // 没有超时信号时，不可达的地址会一直挂到平台层才返回
+                signal: AbortSignal.timeout(SINGLE_SUBSCRIPTION_TIMEOUT_MS),
             };
             const trafficFetchOptions = {
                 headers: { 'User-Agent': 'clash-verge/v2.4.3' },
                 redirect: 'follow',
+                signal: AbortSignal.timeout(SINGLE_SUBSCRIPTION_TIMEOUT_MS),
             };
 
             // cf 选项需传给 fetch() 而非 Request()：仅在用户显式启用跳过证书验证时传递
@@ -420,7 +497,10 @@ export async function handleNodeCountRequest(request, env) {
                     env,
                     await StorageFactory.getStorageType(env)
                 );
-                const originalSubs = (await storageAdapter.get('misub_subscriptions_v1')) || [];
+                const originalSubs =
+                    (typeof storageAdapter.getAllSubscriptions === 'function'
+                        ? await storageAdapter.getAllSubscriptions()
+                        : await storageAdapter.get('misub_subscriptions_v1')) || [];
                 const subToUpdate = originalSubs.find((s) => s.url === subUrl);
 
                 if (subToUpdate) {
@@ -518,18 +598,42 @@ export async function handleBatchUpdateNodesRequest(request, env) {
             env,
             await StorageFactory.getStorageType(env)
         );
-        const allSubscriptions = (await storageAdapter.get('misub_subscriptions_v1')) || [];
+        const allSubscriptions =
+            (typeof storageAdapter.getAllSubscriptions === 'function'
+                ? await storageAdapter.getAllSubscriptions()
+                : await storageAdapter.get('misub_subscriptions_v1')) || [];
 
-        // 过滤出要更新的订阅
-        const targetSubscriptions = allSubscriptions.filter(
+        // 过滤出要更新的订阅；暂停自动更新的机场不参与批量刷新
+        const requestSubscriptions = allSubscriptions.filter(
             (sub) =>
                 subscriptionIds.includes(sub.id) &&
                 sub.enabled &&
                 sub.url &&
                 sub.url.startsWith('http')
         );
+        const targetSubscriptions = filterAutoUpdateSubscriptions(requestSubscriptions);
+        const skippedPausedSubscriptions = requestSubscriptions.filter(isAutoUpdatePaused);
 
         if (targetSubscriptions.length === 0) {
+            // 全部命中「暂停自动更新」属于正常跳过，不按无效订阅报 400
+            if (skippedPausedSubscriptions.length > 0) {
+                return createJsonResponse({
+                    success: true,
+                    results: [],
+                    skipped: skippedPausedSubscriptions.map((sub) => ({
+                        subscriptionId: sub.id,
+                        subscriptionName: sub.name || '',
+                        reason: 'auto_update_paused',
+                    })),
+                    summary: {
+                        totalSubscriptions: 0,
+                        successfulUpdates: 0,
+                        failedUpdates: 0,
+                        skippedSubscriptions: skippedPausedSubscriptions.length,
+                        totalNodes: 0,
+                    },
+                });
+            }
             return createJsonResponse(
                 {
                     error: '没有找到需要更新的有效订阅',
@@ -538,8 +642,48 @@ export async function handleBatchUpdateNodesRequest(request, env) {
             );
         }
 
+        // D1 节点持久化：批量刷新的唯一数据源是快照，
+        // 直接刷新快照并从快照回填订阅元数据，避免「先拉一遍再拉一遍」。
+        if (isNodePersistenceEnabled(env, await resolveNodePersistenceSettings(env))) {
+            const persistenceResults = await Promise.all(
+                targetSubscriptions.map(async (subscription) => {
+                    const refreshed = await refreshSubscriptionSnapshot(env, subscription, {
+                        reason: 'batch-refresh',
+                    });
+                    // 持久化模式下唯一事实源是快照：不再回写 subscriptions 的运行时字段。
+                    return {
+                        subscriptionId: subscription.id,
+                        subscriptionName: subscription.name || '',
+                        success: Boolean(refreshed.success),
+                        nodeCount: Number(refreshed.nodeCount) || 0,
+                        userInfo: refreshed.userInfo || null,
+                        error: refreshed.error || null,
+                    };
+                })
+            );
+            const ok = persistenceResults.filter((item) => item.success);
+            return createJsonResponse({
+                success: true,
+                results: persistenceResults,
+                skipped: skippedPausedSubscriptions.map((sub) => ({
+                    subscriptionId: sub.id,
+                    subscriptionName: sub.name || '',
+                    reason: 'auto_update_paused',
+                })),
+                summary: {
+                    totalSubscriptions: targetSubscriptions.length,
+                    successfulUpdates: ok.length,
+                    failedUpdates: persistenceResults.length - ok.length,
+                    skippedSubscriptions: skippedPausedSubscriptions.length,
+                    totalNodes: ok.reduce((sum, item) => sum + item.nodeCount, 0),
+                },
+            });
+        }
+
         // 单个订阅超时时间（毫秒）
-        const SINGLE_SUB_TIMEOUT = 15000;
+        const SINGLE_SUB_TIMEOUT = SINGLE_SUBSCRIPTION_TIMEOUT_MS;
+        // 证书校验只在用户显式开启时跳过，与单订阅刷新、订阅输出链路一致
+        const batchCfOptions = await resolveNodeCountFetchCfOptions(env);
 
         // 并行获取所有订阅的节点（带超时）
         const updatePromises = targetSubscriptions.map(async (subscription) => {
@@ -560,21 +704,26 @@ export async function handleBatchUpdateNodesRequest(request, env) {
                         effectiveUserAgent
                     );
                 }
+                requestUrl = assertSubscriptionFetchUrl(subscription.url, requestUrl);
 
-                // 使用 Promise.race 实现超时
-                const fetchPromise = fetch(
-                    new Request(requestUrl, {
-                        headers: { 'User-Agent': effectiveUserAgent },
-                        redirect: 'follow',
-                    }),
-                    { cf: { insecureSkipVerify: true } }
-                );
-
-                const timeoutPromise = new Promise((_, reject) =>
-                    setTimeout(() => reject(new Error('请求超时')), SINGLE_SUB_TIMEOUT)
-                );
-
-                const response = await Promise.race([fetchPromise, timeoutPromise]);
+                // 超时直接中止底层请求，而不是只让等待方先返回
+                let response;
+                try {
+                    response = await fetch(
+                        new Request(requestUrl, {
+                            headers: { 'User-Agent': effectiveUserAgent },
+                            redirect: 'follow',
+                            signal: AbortSignal.timeout(SINGLE_SUB_TIMEOUT),
+                        }),
+                        batchCfOptions
+                    );
+                } catch (fetchError) {
+                    const timedOut =
+                        fetchError?.name === 'TimeoutError' || fetchError?.name === 'AbortError';
+                    throw new Error(
+                        timedOut ? '请求超时' : fetchError?.message || String(fetchError)
+                    );
+                }
 
                 if (!response.ok) {
                     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -642,10 +791,16 @@ export async function handleBatchUpdateNodesRequest(request, env) {
         return createJsonResponse({
             success: true,
             results,
+            skipped: skippedPausedSubscriptions.map((sub) => ({
+                subscriptionId: sub.id,
+                subscriptionName: sub.name || '',
+                reason: 'auto_update_paused',
+            })),
             summary: {
                 totalSubscriptions: targetSubscriptions.length,
                 successfulUpdates: successfulUpdates.length,
                 failedUpdates: targetSubscriptions.length - successfulUpdates.length,
+                skippedSubscriptions: skippedPausedSubscriptions.length,
                 totalNodes,
             },
         });
@@ -677,10 +832,20 @@ export async function handleCleanNodesRequest(request, env) {
         if (profileId) {
             // 清理指定订阅组的节点
             const { handleSubscriptionNodesRequest } = await import('../subscription-handler.js');
-            const previewResult = await handleSubscriptionNodesRequest(request, env);
+            // 请求体上面已经读过，必须用解析结果重新构造一个 Request
+            const nodeRequest = new Request('https://nodes-clean.local', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(requestData),
+            });
+            const previewResponse = await handleSubscriptionNodesRequest(nodeRequest, env);
+            const previewResult = await previewResponse.json().catch(() => ({}));
 
-            if (!previewResult.success) {
-                return createErrorResponse(`获取订阅组节点失败: ${previewResult.error}`, 400);
+            if (!previewResponse.ok || !previewResult.success) {
+                return createErrorResponse(
+                    `获取订阅组节点失败: ${previewResult.error || `HTTP ${previewResponse.status}`}`,
+                    400
+                );
             }
 
             // 去重处理

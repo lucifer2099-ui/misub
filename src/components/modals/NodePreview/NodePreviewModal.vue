@@ -6,11 +6,13 @@
     import { useManualNodes } from '../../../composables/useManualNodes.js';
     import { useI18n } from '../../../i18n/index.js';
     import { isNetworkErrorMessage } from '../../../utils/network-error.js';
+    import { copyTextToClipboard } from '../../../utils/clipboard.js';
     import Modal from '../../forms/Modal.vue';
     import NodeFilters from './components/NodeFilters.vue';
     import NodeList from './components/NodeList.vue';
     import NodeCard from './components/NodeCard.vue';
     import NodePagination from './components/NodePagination.vue';
+    import { REGION_EMOJI } from '../../../../functions/modules/utils/geo-utils.js';
 
     const isDev = import.meta.env.DEV;
     const { t } = useI18n();
@@ -40,6 +42,8 @@
     const loading = ref(false);
     const error = ref('');
     const allNodes = ref([]); // 存储所有节点
+    // 预览数据来源：persistence=读 D1 快照；live=本次实时拉取
+    const nodeSource = ref('live');
     const currentPage = ref(1);
     const pageSize = ref(24);
     const viewMode = ref('list'); // 'list' 或 'card'
@@ -135,9 +139,15 @@
     });
 
     const subtitle = computed(() => {
-        return props.profileId
+        const base = props.profileId
             ? t('nodePreview.profileSubtitle')
             : t('nodePreview.subscriptionSubtitle');
+        // 括号里直接标出来源，避免用户把预览结果和卡片上的节点数/流量混为一谈
+        const sourceTag =
+            nodeSource.value === 'persistence'
+                ? t('nodePreview.sourceSnapshotTag')
+                : t('nodePreview.sourceLiveTag');
+        return nodeSource.value ? `${base}${sourceTag}` : base;
     });
 
     // 过滤后的节点
@@ -278,6 +288,7 @@
             }
 
             allNodes.value = data.nodes || [];
+            nodeSource.value = data.nodeSource === 'persistence' ? 'persistence' : 'live';
             protocolStats.value = data.stats?.protocols || {};
             regionStats.value = data.stats?.regions || {};
 
@@ -353,25 +364,12 @@
 
     // 复制节点链接
     const copyNodeUrl = async (node, nodeId) => {
-        try {
-            await navigator.clipboard.writeText(node.url);
-            copiedNodeId.value = nodeId;
-            setTimeout(() => {
-                copiedNodeId.value = '';
-            }, 2000);
-        } catch (err) {
-            // 降级方案
-            const textArea = document.createElement('textarea');
-            textArea.value = node.url;
-            document.body.appendChild(textArea);
-            textArea.select();
-            document.execCommand('copy');
-            document.body.removeChild(textArea);
-            copiedNodeId.value = nodeId;
-            setTimeout(() => {
-                copiedNodeId.value = '';
-            }, 2000);
-        }
+        const ok = await copyTextToClipboard(node.url);
+        if (!ok) return;
+        copiedNodeId.value = nodeId;
+        setTimeout(() => {
+            copiedNodeId.value = '';
+        }, 2000);
     };
 
     // 获取协议类型的显示样式
@@ -395,8 +393,9 @@
     // 获取地区 Emoji
     const getRegionEmoji = (region) => {
         if (!region) return '🌐';
+        if (REGION_EMOJI[region]) return REGION_EMOJI[region];
 
-        // 常见国家/地区映射
+        // 英文代码别名。中文地区名以 geo-utils 的旗帜表为准，台湾固定为 🇨🇳。
         const regionMap = {
             HK: '🇭🇰',
             'Hong Kong': '🇭🇰',
@@ -589,6 +588,29 @@
         </template>
 
         <template #body>
+            <!-- 数据来源说明：未启用持久化时提醒这是实时拉取结果 -->
+            <div
+                v-if="!loading && !error && allNodes.length > 0"
+                class="mx-4 mt-4 flex items-start gap-2 rounded-xl border px-4 py-3 text-xs leading-relaxed sm:mx-8"
+                :class="
+                    nodeSource === 'persistence'
+                        ? 'border-emerald-200/70 bg-emerald-50/70 text-emerald-700 dark:border-emerald-500/20 dark:bg-emerald-500/10 dark:text-emerald-300'
+                        : 'border-amber-200/70 bg-amber-50/70 text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300'
+                "
+                data-testid="node-preview-source-banner"
+            >
+                <span class="mt-[1px] shrink-0 font-bold">
+                    {{ nodeSource === 'persistence' ? 'ⓘ' : '!' }}
+                </span>
+                <span>
+                    {{
+                        nodeSource === 'persistence'
+                            ? t('nodePreview.sourceSnapshotHint')
+                            : t('nodePreview.sourceLiveHint')
+                    }}
+                </span>
+            </div>
+
             <!-- 统计信息 -->
             <div
                 v-if="!loading && !error && Object.keys(protocolStats).length > 0"
@@ -793,12 +815,8 @@
             />
 
             <!-- 节点列表 -->
-            <div
-                class="flex-1 overflow-hidden bg-white dark:bg-gray-800"
-                :class="{ 'pb-24 sm:pb-28': pickingMode }"
-                style="min-height: 0"
-            >
-                <div class="h-full overflow-y-auto px-4 py-4 sm:px-6">
+            <div class="flex-1 overflow-clip bg-white dark:bg-gray-800" style="min-height: 0">
+                <div class="px-4 py-4 sm:px-6">
                     <!-- 加载状态 -->
                     <div v-if="loading" class="flex h-64 items-center justify-center">
                         <div
@@ -908,63 +926,67 @@
                 @go-to-page="goToPage"
             />
         </template>
-    </Modal>
 
-    <!-- [New] Floating Selection Bar -->
-    <Transition name="slide-up">
-        <div
-            v-if="show && pickingMode"
-            class="fixed bottom-4 left-1/2 z-50 w-[94%] max-w-2xl -translate-x-1/2 sm:bottom-6"
-        >
+        <template #footer>
             <div
-                class="flex items-center justify-between gap-4 rounded-2xl border border-white/20 bg-indigo-600 p-4 text-white shadow-2xl backdrop-blur-md"
+                v-if="pickingMode"
+                data-testid="node-picking-bar"
+                class="flex w-full flex-wrap items-center justify-between gap-2"
             >
-                <div class="flex flex-col">
-                    <span class="text-xs opacity-80 tracking-widest font-bold">{{
-                        t('nodePreview.pickingMode')
-                    }}</span>
-                    <span class="text-sm font-medium"
+                <div class="flex items-center gap-2 text-sm">
+                    <span
+                        class="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-bold text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300"
+                    >
+                        {{ t('nodePreview.pickingMode') }}
+                    </span>
+                    <span class="font-medium text-gray-700 dark:text-gray-200"
                         >{{ t('nodePreview.selectedNodesPrefix') }}
-                        <span class="text-lg font-black">{{ selectedUrls.size }}</span>
+                        <span class="font-black text-indigo-600 dark:text-indigo-300">{{
+                            selectedUrls.size
+                        }}</span>
                         {{ t('nodePreview.selectedNodesSuffix') }}</span
                     >
                 </div>
                 <div class="flex flex-wrap items-center justify-end gap-2">
                     <button
+                        type="button"
                         @click="selectAll"
-                        class="rounded-xl bg-white/10 px-3 py-1.5 text-xs transition-colors hover:bg-white/20"
+                        class="rounded-lg bg-gray-100 px-3 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
                     >
                         {{ t('actions.selectAll') }}
                     </button>
                     <button
+                        type="button"
                         @click="clearSelection"
-                        class="rounded-xl bg-white/10 px-3 py-1.5 text-xs transition-colors hover:bg-white/20"
+                        class="rounded-lg bg-gray-100 px-3 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
                     >
                         {{ t('common.clear') }}
                     </button>
                     <button
+                        type="button"
                         @click="handleSaveSelection"
-                        class="rounded-xl bg-white px-4 py-2 text-sm font-bold text-indigo-600 shadow-lg transition-all hover:bg-indigo-50 active:scale-95"
+                        class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-indigo-700 active:scale-95"
                     >
                         {{ t('nodePreview.saveSelection') }}
                     </button>
                 </div>
             </div>
-        </div>
-    </Transition>
+            <template v-else>
+                <button
+                    type="button"
+                    @click="closeModal"
+                    class="px-4 py-2 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-semibold text-sm misub-radius-lg transition-colors"
+                >
+                    {{ t('actions.cancel') }}
+                </button>
+                <button
+                    type="button"
+                    @click="closeModal"
+                    class="px-4 py-2 text-white font-semibold text-sm misub-radius-lg transition-colors bg-indigo-600 hover:bg-indigo-700"
+                >
+                    {{ t('actions.confirm') }}
+                </button>
+            </template>
+        </template>
+    </Modal>
 </template>
-
-<style scoped>
-    .slide-up-enter-active,
-    .slide-up-leave-active {
-        transition: all 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
-    }
-    .slide-up-enter-from {
-        transform: translate(-50%, 100%);
-        opacity: 0;
-    }
-    .slide-up-leave-to {
-        transform: translate(-50%, 100%);
-        opacity: 0;
-    }
-</style>

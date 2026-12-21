@@ -34,6 +34,7 @@ import { StorageFactory, SettingsCache } from './storage-adapter.js';
 import { KV_KEY_SETTINGS, DEFAULT_SETTINGS as defaultSettings } from './modules/config.js';
 import { handleCronTrigger } from './modules/notifications.js';
 import { authMiddleware, renewAuthSession } from './modules/auth-middleware.js';
+import { timingSafeEqualString } from './modules/security-utils.js';
 
 function parseCorsOrigins(env, requestUrl) {
     const configured = (env?.CORS_ORIGINS || '')
@@ -204,8 +205,8 @@ export async function onRequest(context) {
                 const cronAuthHeader = request.headers.get('Authorization');
                 const cronSecretParam = url.searchParams.get('secret');
                 const isAuthorized =
-                    cronAuthHeader === `Bearer ${expectedSecret}` ||
-                    cronSecretParam === expectedSecret;
+                    timingSafeEqualString(cronAuthHeader, `Bearer ${expectedSecret}`) ||
+                    timingSafeEqualString(cronSecretParam, expectedSecret);
 
                 if (!isAuthorized) {
                     return createJsonResponse({ error: 'Unauthorized' }, 401);
@@ -248,10 +249,20 @@ export async function onRequest(context) {
                 if (isBrandAsset && settings?.disguise?.enabled) {
                     const isAuthenticated = await authMiddleware(request, env);
                     if (!isAuthenticated) {
-                        return (
-                            createDisguiseResponse(settings?.disguise, request.url) ||
-                            new Response('Not Found', { status: 404 })
-                        );
+                        // 品牌资源是图片请求：回伪装 HTML 页既没意义，又会因为
+                        // 响应体是 HTML 被 CDN 当成静态资源缓存（线上实测 4 小时），
+                        // 已登录用户随后仍会拿到这份缓存的 404。这里直接给空的
+                        // 404 并显式禁止缓存，避免污染边缘缓存。
+                        return new Response('Not Found', {
+                            status: 404,
+                            headers: {
+                                'Content-Type': 'text/plain; charset=utf-8',
+                                'Cache-Control':
+                                    'no-store, no-cache, must-revalidate, proxy-revalidate',
+                                'CDN-Cache-Control': 'no-store',
+                                'Surrogate-Control': 'no-store',
+                            },
+                        });
                     }
                 }
 
@@ -393,12 +404,13 @@ export async function onRequest(context) {
         }
         return await renewAuthSession(request, env, response);
     } catch (error) {
-        // 全局错误处理
+        // 全局错误处理。异常信息可能带着存储细节（表名、SQL、键名），
+        // 只写进服务端日志，不回显给调用方。
         console.error('[Main Handler Error]', error);
         return createJsonResponse(
             {
                 error: 'Internal Server Error',
-                message: error.message,
+                message: '服务暂时出现问题，请稍后重试',
             },
             500
         );

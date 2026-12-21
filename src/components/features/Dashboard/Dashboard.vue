@@ -1,6 +1,9 @@
 <script setup>
-    import { ref, computed, onMounted, onUnmounted, defineAsyncComponent, watch } from 'vue';
+    import { ref, computed, onMounted, onUnmounted, defineAsyncComponent } from 'vue';
     import { formatBytes } from '../../../lib/utils.js';
+    import { getProfileShareIdentifier } from '../../../utils/profile-link.js';
+    import { inferAirportRootDomain } from '../../../utils/airport-domain.js';
+    import { rememberDomainName } from '../../../utils/domain-name-memory.js';
     import { useToastStore } from '../../../stores/toast.js';
     import { useUIStore } from '../../../stores/ui.js';
     import { useDataStore } from '../../../stores/useDataStore.js';
@@ -10,7 +13,9 @@
     import { useSubscriptionForms } from '../../../composables/useSubscriptionForms.js';
     import { useNodeForms } from '../../../composables/useNodeForms.js';
     import { useBulkImportLogic } from '../../../composables/useBulkImportLogic.js';
+    import { useAirportGroupActions } from '../../../composables/useAirportGroupActions.js';
     import { useBackupLogic } from '../../../composables/useBackupLogic.js';
+    import { confirmAction } from '../../../composables/useConfirm.js';
     import { storeToRefs } from 'pinia';
     import { useI18n } from '@/i18n/index.js';
     import { readRawPreference, writeRawPreference } from '@/utils/local-preference.js';
@@ -61,6 +66,13 @@
 
     const saveState = ref('idle');
 
+    // 节点持久化是否生效：D1 能力可用 + 用户已开启
+    const persistenceEnabled = computed(() => {
+        const config = settings.value || {};
+        const capabilities = config.capabilities || {};
+        return capabilities.available === true && config.enableNodePersistence === true;
+    });
+
     // Wrapper for markDirty to also reset saveState
     const markDirty = () => {
         dataStore.markDirty();
@@ -98,7 +110,7 @@
                 const token = settings.value.profileToken;
                 const baseUrl = window.location.origin;
                 // Using similar logic to useProfiles copy link
-                const idToUse = profile.customId || profile.id;
+                const idToUse = getProfileShareIdentifier(profile);
                 qrCodeUrl.value = `${baseUrl}/${token}/${idToUse}`;
                 qrCodeTitle.value = profile.name || t('profiles.qrCodeTitle');
                 showQRCodeModal.value = true;
@@ -134,11 +146,18 @@
         addSubscriptionsFromBulk,
         handleUpdateNodeCount,
         batchUpdateAllSubscriptions,
-        startAutoUpdate,
-        stopAutoUpdate,
-        restartAutoUpdate,
         reorderSubscriptions,
     } = useSubscriptions(markDirty);
+
+    // 订阅的机场分组动作；renameGroup 已被手动节点分组占用，这里起别名
+    const {
+        renameGroup: renameAirportGroup,
+        setGroupIdentity: setAirportGroupIdentity,
+        resetIdentity: resetAirportIdentity,
+    } = useAirportGroupActions({
+        subscriptions,
+        updateSubscription,
+    });
 
     const {
         manualNodes,
@@ -232,6 +251,7 @@
     const showSubscriptionImportModal = ref(false);
     const showLogModal = ref(false);
     const logProfileName = ref('');
+    const logProfileId = ref('');
     const showBatchDeleteModal = ref(false);
     const batchDeleteIds = ref([]);
     const showDedupModal = ref(false);
@@ -282,25 +302,11 @@
         if (savedViewMode) {
             manualNodeViewMode.value = savedViewMode;
         }
-        // 启动订阅自动更新定时器（每30分钟）
-        startAutoUpdate();
     });
 
     onUnmounted(() => {
         window.removeEventListener('beforeunload', handleBeforeUnload);
-        // 停止订阅自动更新定时器
-        stopAutoUpdate();
     });
-
-    // 监听设置变更，重启自动更新定时器
-    watch(
-        () => settings.value?.autoUpdateInterval,
-        (newInterval) => {
-            if (newInterval !== undefined) {
-                restartAutoUpdate(newInterval);
-            }
-        }
-    );
 
     const setViewMode = (mode) => {
         manualNodeViewMode.value = mode;
@@ -336,7 +342,16 @@
         deleteSubscription(subId);
         // cleanup 已在 deleteSubscription 内部通过 removeSubscriptionFromProfiles 实现
     };
-    const handleDeleteNodeWithCleanup = (nodeId) => {
+    // 单条删除二次确认：触屏上图标按钮容易误触，删掉即落盘不可恢复。
+    // 复用全局 confirmAction + <ConfirmDialog>（与批量删除同一套弹窗）。
+    const handleDeleteNodeWithCleanup = async (nodeId) => {
+        const confirmed = await confirmAction({
+            title: t('manualNodes.deleteConfirmTitle'),
+            message: t('manualNodes.deleteConfirmBody'),
+            confirmText: t('actions.delete'),
+            variant: 'danger',
+        });
+        if (!confirmed) return;
         deleteNode(nodeId);
         // cleanup 已在 deleteNode 内部通过 removeManualNodeFromProfiles 实现
     };
@@ -451,6 +466,7 @@
         const profile = profiles.value.find((p) => p.id === profileId || p.customId === profileId);
         if (profile) {
             logProfileName.value = profile.name;
+            logProfileId.value = profile.id;
             showLogModal.value = true;
         }
     };
@@ -512,6 +528,7 @@
                     :current-page="subsCurrentPage"
                     :total-pages="subsTotalPages"
                     :is-sorting="isSortingSubs"
+                    :persistence-enabled="persistenceEnabled"
                     @update-search="(query) => (subscriptionSearchQuery = query)"
                     @add="handleAddSubscription"
                     @delete="handleDeleteSubscriptionWithCleanup"
@@ -527,6 +544,10 @@
                     @reorder="reorderSubscriptions"
                     @qrcode="(id) => handleQRCode(id, 'subscription')"
                     @import="showBulkImportModal = true"
+                    @rename-group="renameAirportGroup"
+                    @assign-airport-group="setAirportGroupIdentity"
+                    @split-airport-group="setAirportGroupIdentity"
+                    @reset-group="resetAirportIdentity"
                 />
 
                 <!-- Manual Node Panel -->
@@ -608,7 +629,11 @@
         v-model:show="showBulkImportModal"
         @import="(txt, tag) => handleBulkImport(txt, tag)"
     />
-    <LogModal v-model:show="showLogModal" />
+    <LogModal
+        v-model:show="showLogModal"
+        :filter-profile-id="logProfileId"
+        :filter-profile-name="logProfileName"
+    />
     <Modal v-model:show="showDeleteSubsModal" @confirm="handleDeleteAllSubscriptionsWithCleanup"
         ><template #title>
             <h3 class="text-lg font-bold text-red-500">
@@ -702,6 +727,7 @@
         v-model:show="showSubModal"
         :is-new="isNewSubscription"
         :editing-subscription="editingSubscription"
+        :persistence-enabled="persistenceEnabled"
         @confirm="handleSaveSubscription"
     />
 

@@ -12,6 +12,7 @@ import { convertClashProxyToUrl } from '../../utils/clash-to-url.js';
 import { extractSingboxNodes } from './singbox-to-url.js';
 import { validateSS2022Node, fixSS2022Node } from './ss2022-validator.js';
 import { extractNodeMetadata } from './metadata-extractor.js';
+import { parseV2rayNLink } from './v2rayn-parser.js';
 
 /**
  * 支持的节点协议正则表达式
@@ -194,7 +195,36 @@ export function extractValidNodes(text) {
 
     let nodes = [];
 
-    // 0. 尝试解析为 sing-box / JSON 配置（outbounds 列表）
+    const extractClashConfigNodes = (configObj) => {
+        if (!configObj || typeof configObj !== 'object') return [];
+        const extracted = [];
+        const topProxies = configObj.proxies || configObj.Proxy;
+        if (Array.isArray(topProxies)) {
+            topProxies.forEach((proxy) => {
+                const url = convertClashProxyToUrl(proxy);
+                if (url) extracted.push(url);
+            });
+        }
+        const providers = configObj['proxy-providers'];
+        if (providers && typeof providers === 'object' && !Array.isArray(providers)) {
+            Object.values(providers).forEach((provider) => {
+                if (
+                    provider &&
+                    typeof provider === 'object' &&
+                    String(provider.type || '').toLowerCase() === 'inline' &&
+                    Array.isArray(provider.payload)
+                ) {
+                    provider.payload.forEach((proxy) => {
+                        const url = convertClashProxyToUrl(proxy);
+                        if (url) extracted.push(url);
+                    });
+                }
+            });
+        }
+        return extracted;
+    };
+
+    // 0. 尝试解析为 sing-box / Mihomo JSON 配置（outbounds / proxies / inline proxy-providers）
     const trimmed = text.trim();
     if (trimmed.startsWith('{')) {
         try {
@@ -203,28 +233,21 @@ export function extractValidNodes(text) {
                 nodes = extractSingboxNodes(jsonObj);
                 if (nodes.length > 0) return nodes;
             }
+            const clashJsonNodes = extractClashConfigNodes(jsonObj);
+            if (clashJsonNodes.length > 0) return clashJsonNodes;
         } catch (e) {
             console.debug('[NodeParser] JSON parse failed, trying other formats:', e);
         }
     }
 
-    // 1. 尝试解析为 Clash YAML
-    // 只有当包含 proxies 关键字时才尝试，避免普通文本解析报错
+    // 1. 尝试解析为 Clash / Mihomo YAML
+    // 只有当包含 proxies 或 proxy-providers 关键字时才尝试，避免普通文本解析报错
     const lowerText = text.toLowerCase();
-    if (/\bproxies\s*:/.test(lowerText)) {
+    if (/\b(proxies|proxy-providers)\s*:/.test(lowerText)) {
         try {
             const yamlObj = yaml.load(text);
-            // 兼容 proxies 和 Proxy 字段
-            const proxies = yamlObj.proxies || yamlObj.Proxy;
-
-            if (Array.isArray(proxies)) {
-                proxies.forEach((proxy) => {
-                    const url = convertClashProxyToUrl(proxy);
-                    if (url) nodes.push(url);
-                });
-                // 如果成功解析出节点，直接返回，不再尝试其他方式
-                if (nodes.length > 0) return nodes;
-            }
+            nodes = extractClashConfigNodes(yamlObj);
+            if (nodes.length > 0) return nodes;
         } catch (e) {
             console.debug('[NodeParser] YAML parse failed, trying other formats:', e);
         }
@@ -260,6 +283,13 @@ export function extractValidNodes(text) {
         .map((line) => line.trim());
 
     for (const line of lines) {
+        // v2rayN 私有分享格式：v2rayn://<protocol>/<base64url(JSON)>
+        if (/^v2rayn:\/\//i.test(line)) {
+            const converted = parseV2rayNLink(line);
+            if (converted) nodes.push(converted);
+            continue;
+        }
+
         if (NODE_PROTOCOL_REGEX.test(line)) {
             nodes.push(line);
             continue;

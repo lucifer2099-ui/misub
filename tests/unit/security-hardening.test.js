@@ -346,9 +346,13 @@ describe('security hardening', () => {
             expect(warnSpy).toHaveBeenCalledWith(
                 '[Storage] No KV binding found, using noop adapter'
             );
-            expect(infoSpy).toHaveBeenCalledWith(
-                '[Cron] Starting parallel update for 0 subscriptions'
-            );
+            // 未启用 D1 节点持久化时，Cron 直接跳过，不发起任何机场请求。
+            const skipBody = await queryResponse.clone().json();
+            expect(skipBody).toMatchObject({
+                success: true,
+                skipped: true,
+                reason: 'node_persistence_disabled',
+            });
         } finally {
             warnSpy.mockRestore();
             infoSpy.mockRestore();
@@ -627,7 +631,8 @@ describe('security hardening', () => {
     it('redacts sensitive fields from exported settings and subscriptions', async () => {
         const env = {
             MISUB_KV: createKv({
-                misub_settings_v1: JSON.stringify({
+                // 真实的设置键：导出必须读到这里，而不是已废弃的 misub_settings_v1
+                worker_settings_v1: JSON.stringify({
                     mytoken: 'export-token-secret',
                     cronSecret: 'cron-secret-value',
                     BotToken: 'telegram-bot-token',
