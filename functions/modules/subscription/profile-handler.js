@@ -8,7 +8,13 @@ import {
 } from '../utils/node-parser.js';
 import { applyNodeTransformPipeline } from '../../utils/node-transformer.js';
 import { runOperatorChain } from '../../utils/operator-runner.js';
-import { KV_KEY_SUBS, KV_KEY_PROFILES, KV_KEY_SETTINGS, DEFAULT_SETTINGS } from '../config.js';
+import {
+    KV_KEY_SUBS,
+    KV_KEY_PROFILES,
+    KV_KEY_SETTINGS,
+    DEFAULT_SETTINGS,
+    PROFILE_NODE_COUNT_PREFIX,
+} from '../config.js';
 import { fetchSubscriptionNodes } from './node-fetcher.js';
 import {
     ensureSnapshotForOutput,
@@ -412,6 +418,18 @@ export async function handleProfileMode(
                     originalNode?.subscriptionName || nodeInfo.subscriptionName || '未知',
             };
         });
+    }
+
+    // 记录处理后节点数供后台卡片显示（与预览一致）；仅顶层且应用了转换时写，
+    // 失败不影响预览结果。
+    if (applyTransform && depth === 0 && profile.id) {
+        const writeCount = storageAdapter
+            .put(`${PROFILE_NODE_COUNT_PREFIX}${profile.id}`, {
+                count: processedNodes.length,
+                updatedAt: new Date().toISOString(),
+            })
+            .catch(() => {});
+        if (context?.waitUntil) context.waitUntil(writeCount);
     }
 
     // 生成统计信息（使用处理后的节点）

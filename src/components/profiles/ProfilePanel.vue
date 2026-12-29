@@ -1,5 +1,6 @@
 <script setup>
-    import { computed } from 'vue';
+    import { computed, onMounted, watch } from 'vue';
+    import { api } from '../../lib/http.js';
     import ProfileCard from './ProfileCard.vue';
     import MoreActionsMenu from '@/components/shared/MoreActionsMenu.vue';
     import PanelPagination from '@/components/shared/PanelPagination.vue';
@@ -66,6 +67,40 @@
         }
         return props.profiles || [];
     });
+
+    // 打开订阅组列表时后台刷新每个 profile 的处理后节点数（与眼睛预览一致），
+    // 先显示后端缓存值，刷新到哪个更新哪个；并发 3 个避免打爆上游。
+    const refreshedIds = new Set();
+    const refreshNodeCounts = async () => {
+        const targets = (props.profiles || []).filter(
+            (p) => p?.id && p.enabled !== false && !refreshedIds.has(p.id)
+        );
+        targets.forEach((p) => refreshedIds.add(p.id));
+        let index = 0;
+        const worker = async () => {
+            while (index < targets.length) {
+                const profile = targets[index++];
+                try {
+                    const data = await api.post('/api/subscription_nodes', {
+                        profileId: profile.id,
+                        applyTransform: true,
+                        userAgent: 'v2rayN/7.23',
+                    });
+                    if (data?.success && Array.isArray(data.nodes)) {
+                        profile.nodeCount = data.nodes.length;
+                    }
+                } catch {
+                    // 上游拉取失败保留缓存值，不打扰用户
+                }
+            }
+        };
+        await Promise.all([worker(), worker(), worker()]);
+    };
+    onMounted(refreshNodeCounts);
+    watch(
+        () => (props.profiles || []).map((p) => p.id).join(','),
+        () => refreshNodeCounts()
+    );
 
     const handleEdit = (profileId) => emit('edit', profileId);
     const handleDelete = (profileId) => emit('delete', profileId);

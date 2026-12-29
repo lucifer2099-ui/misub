@@ -46,6 +46,7 @@ import {
     KV_KEY_PROFILES,
     KV_KEY_SETTINGS,
     DEFAULT_SETTINGS as defaultSettings,
+    PROFILE_NODE_COUNT_PREFIX,
 } from './config.js';
 import { listRuleTemplates } from './rule-template-handler.js';
 import { normalizeProfileAliases, validateProfileAliases } from './profile-alias.js';
@@ -66,6 +67,14 @@ function normalizeProfile(profile = {}) {
     normalized.enabled = profile.enabled !== false;
     normalized.isPublic = profile.isPublic === true;
     normalized.downloadCount = Number(profile.downloadCount) || 0;
+    // nodeCount 是展示用缓存值，仅在 attach 时带上；保存路径不注入，避免污染存储
+    if ('nodeCount' in profile) {
+        normalized.nodeCount =
+            profile.nodeCount === null || profile.nodeCount === undefined
+                ? null
+                : Number(profile.nodeCount) || 0;
+        normalized.nodeCountUpdatedAt = profile.nodeCountUpdatedAt || null;
+    }
     return normalized;
 }
 
@@ -88,11 +97,25 @@ async function attachProfileDownloadCounts(storageAdapter, profiles) {
     };
 
     const counts = await Promise.all(profiles.map((profile) => readCount(profile)));
+    const nodeCounts = await Promise.all(
+        profiles.map(async (profile) => {
+            const raw = await storageAdapter
+                .get(`${PROFILE_NODE_COUNT_PREFIX}${profile.id}`)
+                .catch(() => null);
+            if (!raw) return null;
+            const parsed = typeof raw === 'string' ? Number(raw) : Number(raw.count);
+            return Number.isFinite(parsed)
+                ? { count: parsed, updatedAt: raw.updatedAt || null }
+                : null;
+        })
+    );
 
     return profiles.map((profile, index) =>
         normalizeProfile({
             ...profile,
             downloadCount: Number(counts[index]) || Number(profile.downloadCount) || 0,
+            nodeCount: nodeCounts[index] ? nodeCounts[index].count : null,
+            nodeCountUpdatedAt: nodeCounts[index] ? nodeCounts[index].updatedAt : null,
         })
     );
 }

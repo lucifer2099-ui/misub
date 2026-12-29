@@ -8,6 +8,8 @@ export const KV_KEY_SUBS = 'misub_subscriptions_v1';
 export const KV_KEY_PROFILES = 'misub_profiles_v1';
 export const KV_KEY_GUESTBOOK = 'misub_guestbook_v1';
 export const KV_KEY_SETTINGS = 'worker_settings_v1';
+// 订阅组处理后节点数缓存（预览/后台刷新时写入，卡片显示用）
+export const PROFILE_NODE_COUNT_PREFIX = 'misub_profile_node_count_';
 
 // Auth
 export const COOKIE_NAME = 'auth_session';

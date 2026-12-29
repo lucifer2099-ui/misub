@@ -38,8 +38,12 @@
     const subProfileCount = computed(() =>
         Array.isArray(props.profile?.subProfiles) ? props.profile.subProfiles.length : 0
     );
-    const manualNodeCount = computed(() =>
-        Array.isArray(props.profile?.manualNodes) ? props.profile.manualNodes.length : 0
+    // 卡片节点数 = 预览处理后节点数（后端缓存 + 后台打开时实时刷新）；
+    // 未知时显示 —，不再拿手工节点数冒充（无手工节点时恒为假 0）。
+    const displayNodeCount = computed(() =>
+        props.profile?.nodeCount === null || props.profile?.nodeCount === undefined
+            ? '—'
+            : props.profile.nodeCount
     );
     const isEnabled = computed(() => props.profile?.enabled !== false);
     const isPublic = computed(() => props.profile?.isPublic === true);
@@ -86,7 +90,7 @@
                         {{
                             t('profiles.counts', {
                                 subscriptions: subscriptionCount,
-                                nodes: manualNodeCount,
+                                nodes: displayNodeCount,
                             })
                         }}
                     </span>
