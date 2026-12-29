@@ -201,7 +201,7 @@
         protocolFilter.value = 'all';
         regionFilter.value = 'all';
         searchQuery.value = '';
-        showProcessed.value = false;
+        showProcessed.value = true; // 重置回默认：显示处理后节点，避免重开预览误看原始全量
         error.value = '';
         allNodes.value = [];
         protocolStats.value = {};
