@@ -34,6 +34,13 @@ function filterAutoSelectMembers(group) {
     );
 }
 
+// 拿不到任何可用成员时的兜底：DNS 出口与 AI 分组拒绝，其余直连，
+// 与 sing-box 渲染器和内置生成器的 pruneProxyGroups 一致。
+function fallbackMemberFor(group) {
+    const name = String(group.name || '');
+    return name.startsWith('🤖') || name === DNS_PROXY_GROUP ? 'REJECT' : 'DIRECT';
+}
+
 const ACL4SSR_ROOT_PROVIDER_FILES = new Set([
     'apple',
     'banad',
@@ -256,12 +263,21 @@ export function renderClashFromTemplateModel(model, options = {}) {
                     (Array.isArray(group.filters) && group.filters.length > 0)
             )
             .map((group) => {
+                const members = filterAutoSelectMembers(group);
+                // mihomo 校验要求每个组必须有 use 或非空 proxies：自动测速组把
+                // DIRECT/REJECT 过滤掉后可能变空（典型是无节点时只剩 REJECT 的
+                // DNS 出口组），整份配置会被拒绝导入。组一律保留不剔除（引用它的
+                // 规则与 DNS nameserver 的 #组名后缀才不悬空），用兜底成员顶替；
+                // 兜底时同时去掉 filter，避免内核再把兜底成员过滤掉。
+                const useFallback = members.length === 0;
                 return {
                     name: group.name,
                     type: mapGroupType(group.type),
-                    proxies: filterAutoSelectMembers(group),
+                    proxies: useFallback ? [fallbackMemberFor(group)] : members,
                     filter:
-                        Array.isArray(group.filters) && group.filters.length > 0
+                        !useFallback &&
+                        Array.isArray(group.filters) &&
+                        group.filters.length > 0
                             ? group.filters.join('|')
                             : undefined,
                     ...group.options,
