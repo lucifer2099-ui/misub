@@ -148,6 +148,10 @@ function parseVlessUrl(url) {
             uuid,
         };
 
+        if (params.has('encryption')) {
+            proxy.encryption = params.get('encryption');
+        }
+
         // 网络类型
         const network = params.get('type') || 'tcp';
         if (network !== 'tcp') {
@@ -309,6 +313,12 @@ function parseVlessUrl(url) {
         // Flow (XTLS)
         if (params.get('flow')) {
             proxy.flow = params.get('flow');
+        }
+        
+        // VLESS Encryption（mlkem768x25519plus）
+        const encryption = params.get('encryption');
+        if (encryption && encryption !== 'none') {
+            proxy.encryption = encryption;
         }
 
         // ALPN
