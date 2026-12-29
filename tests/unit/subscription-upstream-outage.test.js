@@ -172,8 +172,9 @@ describe('订阅输出遇到上游不可用', () => {
         await Promise.allSettled(background);
     });
 
-    // 过滤规则把节点清空是用户配置的预期结果，不是上游故障
-    it('上游正常，节点被订阅源自己的 include 全部排除时返回 200 空内容', async () => {
+    // 过滤规则把节点全部清空同样是配置事故：返回 503 让客户端保留旧节点，
+    // 而不是 200 空内容把节点清掉（想故意清空请停用订阅源/profile）
+    it('上游正常，节点被订阅源自己的 include 全部排除时返回 503', async () => {
         adapter = createStorageAdapter({
             subscriptions: [{ ...AIRPORT, include: '不会命中的关键词' }],
         });
@@ -181,12 +182,12 @@ describe('订阅输出遇到上游不可用', () => {
 
         const response = await request();
 
-        expect(response.status).toBe(200);
-        expect((await response.text()).trim()).toBe('');
+        expect(response.status).toBe(503);
+        expect(await response.text()).toContain('filters excluded all');
         await Promise.allSettled(background);
     });
 
-    it('上游正常，节点被全局过滤规则全部排除时返回 200 空内容', async () => {
+    it('上游正常，节点被全局过滤规则全部排除时返回 503', async () => {
         adapter = createStorageAdapter({
             subscriptions: [AIRPORT],
             settings: { include: '不会命中的关键词' },
@@ -195,8 +196,8 @@ describe('订阅输出遇到上游不可用', () => {
 
         const response = await request();
 
-        expect(response.status).toBe(200);
-        expect((await response.text()).trim()).toBe('');
+        expect(response.status).toBe(503);
+        expect(await response.text()).toContain('filters excluded all');
         await Promise.allSettled(background);
     });
 

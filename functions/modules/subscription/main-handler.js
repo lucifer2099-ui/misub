@@ -1257,17 +1257,28 @@ export async function handleMisubRequest(context) {
         : countSubscriptionNodes(combinedNodeList, prependedContentForSubconverter);
     const nodeCountText = `<b>节点数:</b> <code>${nodeCount}</code>`;
 
-    // [Outage Guard] 有订阅源却一个节点都没产出（上游全部失败、或返回的根本不是节点）时，
-    // 「200 + 空内容」会被订阅客户端当成一次成功更新，直接清空现有节点。
-    // 返回 503 让客户端保留上一次的结果。没有任何 HTTP 订阅源、或节点是被用户配置的
-    // 过滤规则排除掉的时候，输出为空是正常情况，不适用。
+    // [Outage Guard] 有订阅源却一个节点都没产出时，「200 + 空内容」会被订阅客户端
+    // 当成一次成功更新，直接清空现有节点。返回 503 让客户端保留上一次的结果。
+    // 两种情况都适用：上游全部失败（或返回的根本不是节点），以及上游明明有节点、
+    // 却被过滤规则全部排除（例如包含正则写错一个空格）——后者同样是配置事故，
+    // 不该让客户端把节点清掉。没有任何 HTTP 订阅源（如纯手动节点）时不适用；
+    // 想故意清空某个 profile 请停用它，不要靠过滤规则清零。
+    // nodeCount 已扣除流量/到期伪节点，只有伪节点时同样按 0 处理。
     const generationStats = context.generationStats;
     const isUpstreamOutage =
-        !combinedNodeList.trim() &&
+        nodeCount === 0 &&
+        !isProfileExpired &&
         generationStats?.sourceCount > 0 &&
         !(generationStats.upstreamAvailableCount > 0);
-    if (isUpstreamOutage) {
-        const errorMessage = `所有订阅源均不可用（${generationStats.sourceCount} 个）`;
+    const isFilterZeroed =
+        nodeCount === 0 &&
+        !isProfileExpired &&
+        generationStats?.sourceCount > 0 &&
+        generationStats.upstreamAvailableCount > 0;
+    if (isUpstreamOutage || isFilterZeroed) {
+        const errorMessage = isFilterZeroed
+            ? `订阅源有节点但被过滤规则全部排除（${generationStats.sourceCount} 个源），请检查包含/排除规则`
+            : `所有订阅源均不可用（${generationStats.sourceCount} 个）`;
         console.warn(`[MiSub Nodes] ${errorMessage}，返回 503 而不是空内容`);
         if (
             !url.searchParams.has('callback_token') &&
@@ -1288,13 +1299,18 @@ export async function handleMisubRequest(context) {
                 errorMessage,
             });
         }
-        return new Response('MiSub: no nodes available, all upstream sources failed.', {
-            status: 503,
-            headers: {
-                'Content-Type': 'text/plain; charset=utf-8',
-                'Cache-Control': 'no-store, no-cache',
-            },
-        });
+        return new Response(
+            isFilterZeroed
+                ? 'MiSub: upstream nodes exist but filters excluded all of them; check include/exclude rules.'
+                : 'MiSub: no nodes available, all upstream sources failed.',
+            {
+                status: 503,
+                headers: {
+                    'Content-Type': 'text/plain; charset=utf-8',
+                    'Cache-Control': 'no-store, no-cache',
+                },
+            }
+        );
     }
 
     // [Support] External Subconverter Logic

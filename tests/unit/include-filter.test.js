@@ -114,6 +114,21 @@ describe('include 过滤', () => {
             expect(text).toContain('JP');
         });
 
+        it('上游有节点但被 include 全部排除时返回 503，不让客户端清空节点', async () => {
+            const { handleMisubRequest } =
+                await import('../../functions/modules/subscription/main-handler.js');
+            const response = await handleMisubRequest({
+                request: new Request(
+                    'https://misub.example/stable-token?target=nodes&include=ZZZ-NO-MATCH',
+                    { headers: { 'User-Agent': 'ClashMeta' } }
+                ),
+                env: {},
+                waitUntil: vi.fn(),
+            });
+            expect(response.status).toBe(503);
+            expect(await response.text()).toContain('filters excluded all');
+        });
+
         it('全局设置里的 include 对订阅输出生效', async () => {
             adapter.store.set('worker_settings_v1', {
                 mytoken: 'stable-token',
